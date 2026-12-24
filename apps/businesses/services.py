@@ -1,7 +1,11 @@
-from django.core.exceptions import ValidationError
+import uuid
+
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 
-from .models import Business
+from .models import Business, BusinessMembership
+
+ACTIVE_BUSINESS_SESSION_KEY = "active_business_id"
 
 # Security-sensitive keys must never be stored in Business.settings JSONField.
 FORBIDDEN_SETTINGS_KEYS = frozenset(
@@ -128,4 +132,82 @@ def deactivate_business(business):
     """Soft-deactivate a Business while preserving all historical records."""
     if business.is_active:
         business.deactivate()
+    return business
+
+
+def get_selectable_businesses(owner):
+    """
+    Return active businesses owned by the user that also have an active OWNER membership.
+    """
+    if not owner or not getattr(owner, "is_authenticated", False):
+        return Business.objects.none()
+
+    return Business.objects.filter(
+        owner=owner,
+        is_active=True,
+        memberships__user=owner,
+        memberships__role=BusinessMembership.Role.OWNER,
+        memberships__status=BusinessMembership.Status.ACTIVE,
+    ).distinct()
+
+
+def clear_active_business(request):
+    """Remove any currently selected business from the session."""
+    if ACTIVE_BUSINESS_SESSION_KEY in request.session:
+        del request.session[ACTIVE_BUSINESS_SESSION_KEY]
+
+
+def set_active_business(request, business):
+    """
+    Validate and store the user's selected active business in the session.
+    Enforces ownership, active business status, and active OWNER membership.
+    """
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        raise PermissionDenied("Authentication is required to select a business.")
+
+    if business.owner_id != user.id:
+        raise PermissionDenied("You do not have permission to select this business.")
+
+    if not business.is_active:
+        raise ValidationError("Deactivated businesses cannot be selected.")
+
+    has_active_owner_membership = BusinessMembership.objects.filter(
+        business=business,
+        user=user,
+        role=BusinessMembership.Role.OWNER,
+        status=BusinessMembership.Status.ACTIVE,
+    ).exists()
+    if not has_active_owner_membership:
+        raise PermissionDenied("An active OWNER membership is required to select this business.")
+
+    request.session[ACTIVE_BUSINESS_SESSION_KEY] = str(business.id)
+    return business
+
+
+def get_active_business(request):
+    """
+    Resolve the user's currently selected business from the session.
+    Clears and returns None if the stored ID is missing, malformed, deactivated,
+    or no longer belongs to the authenticated user.
+    """
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return None
+
+    raw_business_id = request.session.get(ACTIVE_BUSINESS_SESSION_KEY)
+    if not raw_business_id:
+        return None
+
+    try:
+        business_id = uuid.UUID(str(raw_business_id))
+    except (ValueError, TypeError, AttributeError):
+        clear_active_business(request)
+        return None
+
+    business = get_selectable_businesses(user).filter(pk=business_id).first()
+    if business is None:
+        clear_active_business(request)
+        return None
+
     return business
