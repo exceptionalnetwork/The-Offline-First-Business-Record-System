@@ -3,8 +3,12 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.test import TestCase
+from django.urls import reverse
+from rest_framework import status
+from rest_framework.test import APITestCase
 
 from apps.businesses.models import Business, BusinessMembership
+from apps.businesses.services import create_business, deactivate_business, update_business
 
 User = get_user_model()
 
@@ -143,3 +147,218 @@ class BusinessModelTests(TestCase):
         self.assertEqual(business.settings["inventory_enabled"], True)
         self.assertEqual(business.settings["services_enabled"], False)
         self.assertEqual(business.settings["receipt_footer"], "Thank you for shopping with us!")
+
+
+
+class BusinessServiceTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            email="service-owner@example.com",
+            password="StrongPassword123!",
+            full_name="Service Owner",
+        )
+        self.other_user = User.objects.create_user(
+            email="service-other@example.com",
+            password="OtherPassword123!",
+            full_name="Service Other",
+        )
+
+    def test_create_business_service_normalizes_and_creates_owner_membership(self):
+        business = create_business(
+            owner=self.owner,
+            name="  Abdu Mart  ",
+            currency_code="usd",
+            currency_symbol=" $ ",
+            settings={"inventory_enabled": True},
+        )
+        self.assertEqual(business.name, "Abdu Mart")
+        self.assertEqual(business.currency_code, "USD")
+        self.assertEqual(business.currency_symbol, "$")
+        self.assertEqual(business.settings, {"inventory_enabled": True})
+        self.assertTrue(
+            BusinessMembership.objects.filter(
+                business=business,
+                user=self.owner,
+                role=BusinessMembership.Role.OWNER,
+                status=BusinessMembership.Status.ACTIVE,
+            ).exists()
+        )
+
+    def test_create_business_service_ignores_owner_and_is_active_overrides(self):
+        business = create_business(
+            owner=self.owner,
+            name="Protected Store",
+            owner_id=self.other_user.id,
+            is_active=False,
+        )
+        self.assertEqual(business.owner, self.owner)
+        self.assertTrue(business.is_active)
+
+    def test_create_business_service_rejects_forbidden_settings_keys(self):
+        with self.assertRaises(ValidationError) as ctx:
+            create_business(
+                owner=self.owner,
+                name="Bad Settings Store",
+                settings={"permissions": ["all"]},
+            )
+        self.assertIn("settings", ctx.exception.message_dict)
+
+    def test_update_business_service_updates_fields_and_blocks_deactivated(self):
+        business = create_business(owner=self.owner, name="Original Name")
+        updated = update_business(
+            business,
+            name="  Updated Name  ",
+            business_type=Business.BusinessType.SALON,
+            description="Hair and grooming services",
+            currency_code="gbp",
+            currency_symbol="£",
+            owner=self.other_user,
+            is_active=False,
+        )
+        self.assertEqual(updated.name, "Updated Name")
+        self.assertEqual(updated.business_type, Business.BusinessType.SALON)
+        self.assertEqual(updated.currency_code, "GBP")
+        self.assertEqual(updated.currency_symbol, "£")
+        # Owner and activation state cannot be altered via update_business
+        self.assertEqual(updated.owner, self.owner)
+        self.assertTrue(updated.is_active)
+
+        deactivate_business(updated)
+        self.assertFalse(updated.is_active)
+
+        with self.assertRaises(ValidationError):
+            update_business(updated, name="Should Fail")
+
+
+class BusinessAPITests(APITestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            email="api-owner@example.com",
+            password="StrongPassword123!",
+            full_name="API Owner",
+        )
+        self.other_user = User.objects.create_user(
+            email="api-other@example.com",
+            password="OtherPassword123!",
+            full_name="API Other",
+        )
+        self.list_create_url = reverse("businesses:business-list-create")
+
+    def test_unauthenticated_requests_are_rejected(self):
+        response = self.client.get(self.list_create_url)
+        self.assertIn(response.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+        response = self.client.post(self.list_create_url, {"name": "Unauth Store"}, format="json")
+        self.assertIn(response.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+    def test_create_business_api_defaults_to_ngn_and_creates_owner_membership(self):
+        self.client.force_authenticate(user=self.owner)
+        response = self.client.post(
+            self.list_create_url,
+            {
+                "name": "Kano Electronics",
+                "business_type": Business.BusinessType.ELECTRONICS,
+                "description": "Phones and accessories",
+                "settings": {"inventory_enabled": True, "services_enabled": False},
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["name"], "Kano Electronics")
+        self.assertEqual(response.data["currency_code"], "NGN")
+        self.assertEqual(response.data["currency_symbol"], "₦")
+        self.assertEqual(response.data["owner"], str(self.owner.id))
+        self.assertTrue(response.data["is_active"])
+
+        business = Business.objects.get(id=response.data["id"])
+        self.assertEqual(business.memberships.filter(user=self.owner, role=BusinessMembership.Role.OWNER).count(), 1)
+
+    def test_create_business_api_rejects_security_keys_and_invalid_currency(self):
+        self.client.force_authenticate(user=self.owner)
+        bad_settings = self.client.post(
+            self.list_create_url,
+            {"name": "Unsafe Store", "settings": {"roles": ["ADMIN"]}},
+            format="json",
+        )
+        self.assertEqual(bad_settings.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("settings", bad_settings.data)
+
+        bad_currency = self.client.post(
+            self.list_create_url,
+            {"name": "Bad Currency Store", "currency_code": "N1"},
+            format="json",
+        )
+        self.assertEqual(bad_currency.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("currency_code", bad_currency.data)
+
+    def test_edit_business_api_updates_fields_and_ignores_owner_override(self):
+        business = create_business(owner=self.owner, name="Initial Shop")
+        detail_url = reverse("businesses:business-detail-update", args=[business.id])
+
+        self.client.force_authenticate(user=self.owner)
+        response = self.client.patch(
+            detail_url,
+            {
+                "name": "Updated Shop",
+                "currency_code": "usd",
+                "currency_symbol": "$",
+                "owner": str(self.other_user.id),
+                "is_active": False,
+                "settings": {"receipt_footer": "Thank you!"},
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        business.refresh_from_db()
+        self.assertEqual(business.name, "Updated Shop")
+        self.assertEqual(business.currency_code, "USD")
+        self.assertEqual(business.currency_symbol, "$")
+        self.assertEqual(business.owner, self.owner)
+        self.assertTrue(business.is_active)
+        self.assertEqual(business.settings, {"receipt_footer": "Thank you!"})
+
+    def test_list_and_detail_are_scoped_to_owner(self):
+        owner_biz = create_business(owner=self.owner, name="Owner Biz")
+        other_biz = create_business(owner=self.other_user, name="Other Biz")
+
+        self.client.force_authenticate(user=self.owner)
+        list_resp = self.client.get(self.list_create_url)
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        returned_ids = [item["id"] for item in list_resp.data["results"]]
+        self.assertEqual(returned_ids, [str(owner_biz.id)])
+
+        other_detail_url = reverse("businesses:business-detail-update", args=[other_biz.id])
+        self.assertEqual(self.client.get(other_detail_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            self.client.patch(other_detail_url, {"name": "Hacked"}, format="json").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_deactivate_endpoint_and_http_delete_disallowed(self):
+        business = create_business(owner=self.owner, name="Soft Delete Shop")
+        detail_url = reverse("businesses:business-detail-update", args=[business.id])
+        deactivate_url = reverse("businesses:business-deactivate", args=[business.id])
+
+        self.client.force_authenticate(user=self.owner)
+        delete_resp = self.client.delete(detail_url)
+        self.assertEqual(delete_resp.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(Business.objects.filter(id=business.id).exists())
+
+        # Non-owner cannot deactivate
+        self.client.force_authenticate(user=self.other_user)
+        self.assertEqual(self.client.post(deactivate_url).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Owner can deactivate; editing afterwards is blocked
+        self.client.force_authenticate(user=self.owner)
+        deact_resp = self.client.post(deactivate_url)
+        self.assertEqual(deact_resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(deact_resp.data["is_active"])
+
+        edit_after_deact = self.client.patch(detail_url, {"name": "Nope"}, format="json")
+        self.assertEqual(edit_after_deact.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Filtering by ?is_active=true excludes deactivated business
+        active_list = self.client.get(f"{self.list_create_url}?is_active=true")
+        self.assertEqual(active_list.data["results"], [])
+        inactive_list = self.client.get(f"{self.list_create_url}?is_active=false")
+        self.assertEqual([item["id"] for item in inactive_list.data["results"]], [str(business.id)])
