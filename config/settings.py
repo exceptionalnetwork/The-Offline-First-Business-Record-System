@@ -38,6 +38,7 @@ INSTALLED_APPS = [
     # Modular Monolith Apps
     "apps.accounts.apps.AccountsConfig",
     "apps.businesses.apps.BusinessesConfig",
+    "apps.devices.apps.DevicesConfig",
 ]
 
 MIDDLEWARE = [
