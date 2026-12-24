@@ -1,13 +1,26 @@
 import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError
+from django.http import HttpResponse
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
 from rest_framework import status
+from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
 from rest_framework.test import APITestCase
 
+from apps.businesses.middleware import ActiveBusinessMiddleware, get_request_active_business
 from apps.businesses.models import Business, BusinessMembership
+from apps.businesses.permissions import HasActiveBusiness, IsBusinessOwner
+from apps.businesses.scoping import (
+    BusinessScopedQuerySet,
+    BusinessScopedViewMixin,
+    validate_same_business,
+)
 from apps.businesses.services import (
     ACTIVE_BUSINESS_SESSION_KEY,
     clear_active_business,
@@ -494,3 +507,192 @@ class BusinessSwitchingTests(APITestCase):
         self.assertEqual(get_active_business(request), self.biz_a)
         clear_active_business(request)
         self.assertIsNone(get_active_business(request))
+
+
+
+class BusinessIsolationTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            email="iso-owner@example.com",
+            password="StrongPassword123!",
+            full_name="Isolation Owner",
+        )
+        self.other_user = User.objects.create_user(
+            email="iso-other@example.com",
+            password="OtherPassword123!",
+            full_name="Isolation Other",
+        )
+        self.biz_a = create_business(owner=self.owner, name="Iso Alpha")
+        self.biz_b = create_business(owner=self.owner, name="Iso Beta")
+        self.other_biz = create_business(owner=self.other_user, name="Iso Other")
+        self.factory = RequestFactory()
+        self.middleware = ActiveBusinessMiddleware(lambda req: HttpResponse("ok"))
+
+    def _make_request(self, user=None, session=None):
+        request = self.factory.get("/")
+        request.user = user if user is not None else AnonymousUser()
+        request.session = session if session is not None else {}
+        return request
+
+    def test_middleware_attaches_active_business_and_handles_anonymous_and_stale(self):
+        # Anonymous user -> None, no session lookup issues
+        anon_req = self._make_request()
+        self.middleware(anon_req)
+        self.assertIsNone(anon_req.active_business)
+
+        # Authenticated with valid active business
+        valid_req = self._make_request(
+            user=self.owner,
+            session={ACTIVE_BUSINESS_SESSION_KEY: str(self.biz_a.id)},
+        )
+        self.middleware(valid_req)
+        self.assertEqual(valid_req.active_business, self.biz_a)
+
+        # Authenticated with cross-user business ID -> cleared and None
+        cross_req = self._make_request(
+            user=self.owner,
+            session={ACTIVE_BUSINESS_SESSION_KEY: str(self.other_biz.id)},
+        )
+        self.middleware(cross_req)
+        self.assertIsNone(cross_req.active_business)
+        self.assertNotIn(ACTIVE_BUSINESS_SESSION_KEY, cross_req.session)
+
+    def test_get_request_active_business_reevaluates_when_user_changes(self):
+        req = self._make_request(
+            user=AnonymousUser(),
+            session={ACTIVE_BUSINESS_SESSION_KEY: str(self.biz_a.id)},
+        )
+        self.middleware(req)
+        self.assertIsNone(req.active_business)
+
+        # Simulate DRF setting request.user after Django middleware ran
+        req.user = self.owner
+        self.assertEqual(get_request_active_business(req), self.biz_a)
+
+        # Switching to a different user invalidates the cached selection
+        req.user = self.other_user
+        self.assertIsNone(get_request_active_business(req))
+
+    def test_has_active_business_permission(self):
+        perm = HasActiveBusiness()
+
+        anon_req = self._make_request()
+        self.assertFalse(perm.has_permission(anon_req, None))
+
+        no_biz_req = self._make_request(user=self.owner)
+        self.assertFalse(perm.has_permission(no_biz_req, None))
+
+        active_req = self._make_request(
+            user=self.owner,
+            session={ACTIVE_BUSINESS_SESSION_KEY: str(self.biz_a.id)},
+        )
+        self.assertTrue(perm.has_permission(active_req, None))
+
+        # Deactivating selected business denies access on subsequent requests
+        deactivate_business(self.biz_a)
+        after_deact_req = self._make_request(
+            user=self.owner,
+            session={ACTIVE_BUSINESS_SESSION_KEY: str(self.biz_a.id)},
+        )
+        self.assertFalse(perm.has_permission(after_deact_req, None))
+
+    def test_is_business_owner_permission_for_business_and_child_records(self):
+        perm = IsBusinessOwner()
+        child_a = SimpleNamespace(business=self.biz_a)
+        child_other = SimpleNamespace(business=self.other_biz)
+
+        owner_req = self._make_request(user=self.owner)
+        other_req = self._make_request(user=self.other_user)
+        anon_req = self._make_request()
+
+        self.assertFalse(perm.has_permission(anon_req, None))
+        self.assertTrue(perm.has_permission(owner_req, None))
+
+        self.assertTrue(perm.has_object_permission(owner_req, None, self.biz_a))
+        self.assertTrue(perm.has_object_permission(owner_req, None, child_a))
+        self.assertFalse(perm.has_object_permission(owner_req, None, self.other_biz))
+        self.assertFalse(perm.has_object_permission(owner_req, None, child_other))
+        self.assertFalse(perm.has_object_permission(other_req, None, child_a))
+
+        # Suspended membership denies access even if user is legal owner
+        membership = BusinessMembership.objects.get(business=self.biz_a, user=self.owner)
+        membership.status = BusinessMembership.Status.SUSPENDED
+        membership.save(update_fields=["status"])
+        self.assertFalse(perm.has_object_permission(owner_req, None, self.biz_a))
+
+        # Deactivated business denies access
+        membership.status = BusinessMembership.Status.ACTIVE
+        membership.save(update_fields=["status"])
+        deactivate_business(self.biz_a)
+        self.assertFalse(perm.has_object_permission(owner_req, None, self.biz_a))
+
+    def test_business_scoped_queryset_fails_closed_and_isolates_tenants(self):
+        base_qs = BusinessScopedQuerySet(model=BusinessMembership)
+
+        self.assertEqual(list(base_qs.for_business(None)), [])
+        self.assertEqual(list(base_qs.for_owner(AnonymousUser())), [])
+        self.assertEqual(list(base_qs.for_owner(None)), [])
+
+        alpha_memberships = list(base_qs.for_business(self.biz_a))
+        self.assertEqual(len(alpha_memberships), 1)
+        self.assertEqual(alpha_memberships[0].business, self.biz_a)
+
+        owner_memberships = set(base_qs.for_owner(self.owner).values_list("business_id", flat=True))
+        self.assertEqual(owner_memberships, {self.biz_a.id, self.biz_b.id})
+
+        # Deactivated business excluded from for_owner
+        deactivate_business(self.biz_b)
+        owner_memberships = set(base_qs.for_owner(self.owner).values_list("business_id", flat=True))
+        self.assertEqual(owner_memberships, {self.biz_a.id})
+
+    def test_business_scoped_view_mixin_filters_and_enforces_active_business(self):
+        class BaseDummyView:
+            def get_queryset(self):
+                return BusinessMembership.objects.all()
+
+        class ScopedDummyView(BusinessScopedViewMixin, BaseDummyView):
+            pass
+
+        view = ScopedDummyView()
+        view.request = self._make_request(user=self.owner)
+        with self.assertRaises(DRFPermissionDenied):
+            view.get_queryset()
+
+        view.request = self._make_request(
+            user=self.owner,
+            session={ACTIVE_BUSINESS_SESSION_KEY: str(self.biz_a.id)},
+        )
+        qs = view.get_queryset()
+        self.assertEqual(set(qs.values_list("business_id", flat=True)), {self.biz_a.id})
+
+        serializer = MagicMock()
+        view.perform_create(serializer)
+        serializer.save.assert_called_once_with(business=self.biz_a)
+
+        serializer.reset_mock()
+        view.perform_update(serializer)
+        serializer.save.assert_called_once_with(business=self.biz_a)
+
+        # Switching active business immediately switches visible queryset
+        set_active_business(view.request, self.biz_b)
+        view.request._active_business_user_id = None
+        qs_b = view.get_queryset()
+        self.assertEqual(set(qs_b.values_list("business_id", flat=True)), {self.biz_b.id})
+
+    def test_validate_same_business_enforces_fk_boundary(self):
+        same_record = SimpleNamespace(business_id=self.biz_a.id)
+        other_record = SimpleNamespace(business_id=self.biz_b.id)
+        missing_biz_record = SimpleNamespace()
+
+        # Matching business, None, and matching Business/UUID pass
+        validate_same_business(self.biz_a, same_record, None, self.biz_a)
+        validate_same_business(self.biz_a.id, same_record)
+
+        with self.assertRaises(ValidationError):
+            validate_same_business(None, same_record)
+
+        with self.assertRaises(ValidationError):
+            validate_same_business(self.biz_a, other_record)
+
+        with self.assertRaises(ValidationError):
+            validate_same_business(self.biz_a, missing_biz_record)
